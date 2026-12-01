@@ -118,6 +118,7 @@
       <span><i class="dot state-inflight"></i>在途</span>
       <span><i class="dot state-sent"></i>已发送未确认</span>
       <span><i class="dot state-rejected"></i>被缓存上限拒绝</span>
+      <span><i class="dot state-dropped"></i>缓存被清空</span>
       <span><i class="dot state-unsent"></i>未发送</span>
     </div>
     <div class="piece-grid" id="piece-grid"></div>
@@ -139,9 +140,65 @@
     </div>
   </section>
 
+  <section class="card reports-card" id="reports-card" hidden>
+    <div class="card-head">
+      <h2>5. 缓存回报与补送优化</h2>
+      <span class="hint">接收端暂扣回报，逐份放行给发送端；发送端只凭已收到的有效回报跳过缓存片。</span>
+    </div>
+    <div class="metrics report-metrics">
+      <div class="metric">
+        <span class="label">回报开关</span>
+        <strong id="metric-report-mode">启用</strong>
+        <span class="sub" id="metric-report-mode-sub">补送会跳过已缓存片</span>
+      </div>
+      <div class="metric">
+        <span class="label">暂扣回报</span>
+        <strong id="metric-report-held">0 份</strong>
+        <span class="sub" id="metric-report-held-sub">已生成 0 · 已放行 0</span>
+      </div>
+      <div class="metric">
+        <span class="label">发送端已收回报</span>
+        <strong id="metric-report-received">0 份</strong>
+        <span class="sub" id="metric-report-received-sub">过期忽略 0</span>
+      </div>
+      <div class="metric">
+        <span class="label">缓存纪元</span>
+        <strong id="metric-cache-epoch">0</strong>
+        <span class="sub" id="metric-cache-epoch-sub">清空 0 次</span>
+      </div>
+    </div>
+    <div class="report-actions">
+      <button type="button" class="ghost" data-report-action="generate">生成回报</button>
+      <button type="button" class="ghost" data-report-action="release">逐份放行（最早）</button>
+      <button type="button" class="ghost" data-report-action="release_all">放行全部暂扣</button>
+      <button type="button" class="ghost warn-ghost" data-report-action="clear_cache">清空乱序缓存</button>
+      <button type="button" class="ghost" data-report-action="toggle_mode">停用回报</button>
+    </div>
+    <div class="report-status">
+      <p class="notice small" id="report-notice"></p>
+      <p class="fineprint" id="skip-notice">本次补送跳过片号：—</p>
+    </div>
+    <div class="tables">
+      <div class="table-wrap">
+        <h3>暂扣中的回报 <span class="tag" id="held-report-tag">0</span></h3>
+        <div class="table-scroll"><table id="held-report-table">
+          <thead><tr><th>回报</th><th>纪元</th><th>缓存片号</th><th>操作</th></tr></thead>
+          <tbody></tbody>
+        </table></div>
+      </div>
+      <div class="table-wrap">
+        <h3>发送端最新有效回报 <span class="tag" id="latest-report-tag">无</span></h3>
+        <div class="table-scroll"><table id="latest-report-table">
+          <thead><tr><th>回报</th><th>纪元</th><th>缓存片号</th></tr></thead>
+          <tbody></tbody>
+        </table></div>
+      </div>
+    </div>
+  </section>
+
   <section class="card events-card" id="events-card" hidden>
     <div class="card-head">
-      <h2>5. 事件日志</h2>
+      <h2>6. 事件日志</h2>
       <span class="hint">最新在上，最多保留 300 条。</span>
     </div>
     <ol class="events" id="event-list"></ol>

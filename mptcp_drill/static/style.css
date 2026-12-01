@@ -263,6 +263,7 @@ button.warn-ghost { border-color: #6b5525; color: #ffd88a; }
 .state-inflight { background: #0f2f3a; border-color: #1f5d70; color: #a5e6f5; }
 .state-sent { background: #33270f; border-color: #6a5120; color: #f0d59a; }
 .state-rejected { background: #3b1c12; border-color: #6b3223; color: #ffb59b; }
+.state-dropped { background: #3a2430; border-color: #70405a; color: #f0a8c8; }
 .state-unsent { background: #0e1420; border-color: var(--line); color: #6f7c93; }
 
 .tables { display: grid; grid-template-columns: repeat(2, minmax(0, 1fr)); gap: 1rem; margin-top: 1.1rem; }
@@ -298,9 +299,17 @@ td.empty { color: var(--muted); text-align: center; padding: 0.9rem; }
 .state-chip.state-inflight { background: #0f2f3a; color: #a5e6f5; }
 .state-chip.state-sent { background: #33270f; color: #f0d59a; }
 .state-chip.state-rejected { background: #3b1c12; color: #ffb59b; }
+.state-chip.state-dropped { background: #3a2430; color: #f0a8c8; }
 
-.events { list-style: none; margin: 0; padding: 0; max-height: 16rem; overflow: auto; font-size: 0.78rem; }
-.event {
+.report-metrics { margin-bottom: 0.9rem; }
+.report-actions { display: flex; flex-wrap: wrap; gap: 0.4rem; margin-bottom: 0.7rem; }
+.report-actions button { font-size: 0.78rem; padding: 0.42rem 0.62rem; }
+.report-status { display: flex; flex-wrap: wrap; gap: 0.9rem; justify-content: space-between; }
+.report-status p { margin: 0.15rem 0; }
+.seqs-cell { overflow-wrap: anywhere; }
+button.tiny { padding: 0.2rem 0.45rem; font-size: 0.72rem; }
+
+.events { list-style: none; margin: 0; padding: 0; max-height: 16rem; overflow: auto; font-size: 0.78rem; }.event {
   display: grid;
   grid-template-columns: 5.6rem 5rem minmax(0, 1fr);
   gap: 0.5rem;

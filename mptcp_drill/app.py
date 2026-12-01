@@ -217,6 +217,37 @@ def create_app(store: DrillStore | None = None) -> Flask:
             raise DrillError("link 必须是 A 或 B", 400)
         return jsonify({"ok": True, "state": session.release_inflight(link)})
 
+    @bp.post("/api/report/generate")
+    def generate_report():
+        session = get_store().require()
+        return jsonify({"ok": True, "state": session.generate_cache_report()})
+
+    @bp.post("/api/report/release")
+    def release_report():
+        body = request.get_json(silent=True) or {}
+        session = get_store().require()
+        report_id = _parse_seq(body.get("report_id"))
+        return jsonify({"ok": True, "state": session.release_cache_report(report_id)})
+
+    @bp.post("/api/report/release_all")
+    def release_all_reports():
+        session = get_store().require()
+        return jsonify({"ok": True, "state": session.release_all_cache_reports()})
+
+    @bp.post("/api/report/mode")
+    def report_mode():
+        body = request.get_json(silent=True) or {}
+        session = get_store().require()
+        if "enabled" not in body:
+            raise DrillError("缺少 enabled 字段", 400)
+        enabled = _parse_bool(body["enabled"], "enabled")
+        return jsonify({"ok": True, "state": session.set_report_mode(enabled)})
+
+    @bp.post("/api/cache/clear")
+    def clear_cache():
+        session = get_store().require()
+        return jsonify({"ok": True, "state": session.clear_cache()})
+
     @bp.get("/download")
     def download():
         session = get_store().require()

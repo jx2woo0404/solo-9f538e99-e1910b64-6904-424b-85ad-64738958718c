@@ -6,6 +6,11 @@
 - 接收端只按 **连续字节** 推进数据级累计确认（DATA ACK）；
 - 单条子流收到片段只算 **子流确认**，发送端不会因此释放副本；
 - 断掉一条链路后，用剩余链路补送所有未获数据级确认的片段；
+- 接收端可把 **乱序缓存片号** 回报给发送端，补送时跳过这些已缓存的片段，避免白占带宽；
+- 回报由接收端生成后 **暂扣**，可逐份放行，也可制造乱序（旧回报迟到）；
+- 可模拟 **清空乱序缓存**；清空后的回报会让先前丢掉的片重新可补送，旧回报不能挡住它们；
+- 回报收不到时，网管可 **停用回报**，补送回退为重发全部未确认片段；
+- **发送端只凭数据级累计确认释放片段**，跳过缓存片绝不等于释放；
 - 迟到副本不会重复写入接收端；
 - 乱序缓存按 **片数** 设上限，满缓存时仍会收下“正好补齐缺口”的片段。
 
@@ -40,7 +45,18 @@ flask --app mptcp_drill.app run --port 8000      # 或 python3 -m mptcp_drill.ap
    仍留在队列里；点“迟到放行在途”可以模拟这些片段最终晚到（仅对已断开链路开放）。
 5. **补传**：在剩余链路点“补送未确认”或快捷按钮“双路补送”，
    发送端会把所有未被数据级确认覆盖的片段按轮转重新排队。
-6. **下载**：全部连续收齐后，“下载接收端文件”变为可用，下载内容与上传原文件
+6. **缓存回报（可选，用于省带宽）**：
+   - 在“5. 缓存回报与补送优化”卡片点“生成回报”，接收端把当前乱序缓存片号
+     做成一份回报 **暂扣**；发送端此时看不到。
+   - 点“逐份放行（最早）”或表格里的“放行”，把某一份回报真正交给发送端。
+     之后点“补送未确认 / 双路补送”，发送端会 **跳过** 最新有效回报里列出的缓存片，
+     页面“本次补送跳过片号”会显示本次省掉的片号。
+   - “清空乱序缓存”会丢弃缓存并把缓存纪元 +1；随后生成并放行一份新回报，
+     之前随缓存丢掉的片会重新补送。把旧回报 **晚于** 新回报放行（乱序），
+     旧回报会被判为过期而忽略，不会挡住这些片。
+   - 停用回报（“停用回报”按钮）等价于“回报收不到”时的回退：补送重发全部
+     未确认片段，行为与未启用回报时一致。
+7. **下载**：全部连续收齐后，“下载接收端文件”变为可用，下载内容与上传原文件
    逐字节一致（页面上显示 SHA-256 前缀）。
 
 ## 关键语义
@@ -55,6 +71,12 @@ flask --app mptcp_drill.app run --port 8000      # 或 python3 -m mptcp_drill.ap
 | 满缓存补缺口 | `_receive()` / `_accept_contiguous()` | 缺口片段直接按序接收并连带排出缓存 |
 | 迟到副本去重 | `_receive()` 的 `duplicate` 分支 | 已交付或已缓存的片段直接丢弃 |
 | 断链补传 | `retransmit()` | 只排入 `end > data_ack` 且不在目标链路在途的片段 |
+| 缓存回报 | `CacheReport` / `generate_cache_report()` | 接收端快照乱序缓存片号，暂扣待放行 |
+| 回报放行 | `release_cache_report()` / `release_all_cache_reports()` | 逐份交给发送端，可乱序放行 |
+| 有效回报 | `latest_report` + `_accept_report()` | 按 `(epoch, report_id)` 取最新；过期回报忽略 |
+| 跳过缓存片 | `retransmit()` / `_report_skip_seqs()` | 只跳过发送端 **已收到** 的有效回报列出的片 |
+| 清空缓存 | `clear_cache()` | 丢弃缓存、纪元 +1，使旧回报失效 |
+| 回报开关 | `set_report_mode()` | 停用后补送重发全部未确认片段（回退） |
 
 补充说明：
 
@@ -63,6 +85,9 @@ flask --app mptcp_drill.app run --port 8000      # 或 python3 -m mptcp_drill.ap
   “保留且子流已确认”的计数里，等待补送或重传。
 - `retransmit("both")` 在两条链路都在线时轮转分配，同一片段不会在同一链路的
   在途队列里出现两次；对单条链路调用则只补该链路缺的片段。
+- **跳过只看回报、不偷看接收端**：发送端仅凭自己 **已经收到的有效回报** 决定跳过；
+  接收端生成但尚未放行的回报、以及纪元已过期的旧回报，都不会影响发送端。
+- **跳过不释放副本**：被跳过的缓存片仍计入“发送端保留”，只有数据级连续确认覆盖后才释放。
 - 缓存上限校验：0 ≤ cap ≤ 256；文件上限 1 MiB；每片 64–65536 字节（留空自动），
   总片数不超过 512。页面另外限制响应头（CSP、`nosniff`、禁止嵌入），文件名会
   剥离路径后写入页面。
@@ -79,15 +104,22 @@ flask --app mptcp_drill.app run --port 8000      # 或 python3 -m mptcp_drill.ap
 | `POST /api/link` | `{link, up}`，断开 / 恢复链路 |
 | `POST /api/retransmit` | `{link: "A" \| "B" \| "both"}`，补送未获数据级确认的片段 |
 | `POST /api/release_inflight` | `{link}`，断链后在途片段迟到到达 |
+| `POST /api/report/generate` | 接收端生成一份缓存回报并暂扣 |
+| `POST /api/report/release` | `{report_id?}`，放行一份暂扣回报；省略则放行最早一份 |
+| `POST /api/report/release_all` | 放行全部暂扣回报（按生成先后） |
+| `POST /api/report/mode` | `{enabled}`，启用 / 停用按回报跳过（停用即回退重发全部） |
+| `POST /api/cache/clear` | 清空接收端乱序缓存并把缓存纪元 +1 |
 | `GET /download` | 完整拼出后下载 |
 | `GET /healthz` | 健康检查 |
 
 ## 测试与自测
 
 ```bash
-python3 -m pytest -q                 # 31 个单元 + Web API 测试
-python3 scripts/e2e_drill.py http://127.0.0.1:8000   # 真实 HTTP 端到端
-node scripts/ui_smoke.js http://127.0.0.1:8000       # 可选，需要 npm i jsdom@24
+python3 -m pytest -q                 # 55 个单元 + Web API 测试（含回报语义）
+python3 scripts/e2e_drill.py http://127.0.0.1:8000       # 真实 HTTP 端到端（满缓存 + 断链补传）
+python3 scripts/e2e_reports.py http://127.0.0.1:8000     # 回报省副本 / 清空 + 回报倒序 / 停用回退
+node scripts/ui_smoke.js http://127.0.0.1:8000           # 可选，需要 npm i jsdom@24
+node scripts/ui_reports_smoke.js http://127.0.0.1:8000   # 可选，回报面板按钮冒烟
 ```
 
 端到端脚本 `scripts/e2e_drill.py` 的固定场景（满缓存 + 断链补传）：
@@ -100,21 +132,35 @@ node scripts/ui_smoke.js http://127.0.0.1:8000       # 可选，需要 npm i jsd
 6. 放行 A 的 20 个在途迟到副本，数据级确认不前进、全部按重复丢弃；
 7. 下载内容与原文完全一致。
 
-## 实测结果（2026-11-30）
+`scripts/e2e_reports.py` 的固定场景：
 
-在交付环境中运行：
+1. 暂扣回报时发送端看不到，补送仍重发全部 20 片；
+2. 放行回报后补送只重发 18 片，**少发 2 片副本**（跳过缓存 #2/#3），
+   跳过的片仍在“发送端保留”中，证明跳过不等于释放；
+3. 其余片在 B 路到达后文件收齐，接收端从缓存抽出被跳过的 #2/#3；
+4. 清空缓存后生成新回报，先放行新回报、再放行旧回报（乱序），旧回报被判过期，
+   被清空丢掉的 #2/#3 重新补送；
+5. 停用回报后补送重发全部未确认片段，可再启用恢复跳过。
 
-- `python3 -m pytest -q` → **31 passed**
-- `python3 scripts/e2e_drill.py` → 全部 11 项 PASS，含满缓存补缺口、断链补传、
+## 实测结果（2026-12-01）
+
+在交付环境中运行（`docker compose up --build` 启动演练页；本沙箱无 Docker 时的
+等价验证见下）：
+
+- `python3 -m pytest -q` → **55 passed**（原 31 项 + 新增回报语义 / Web API 测试 24 项）
+- `python3 scripts/e2e_drill.py` → 10 项 PASS，含满缓存补缺口、断链补传、
   迟到副本去重、下载 SHA-256 一致
+- `python3 scripts/e2e_reports.py` → 18 项 PASS，覆盖回报暂扣 / 放行省副本、
+  清空缓存后重新补送、回报倒序（旧回报被忽略）、停用回报回退
 - `node scripts/ui_smoke.js`（jsdom 驱动真实页面按钮）→ 14 项 PASS
-- gunicorn 入口（与容器相同的 `docker-entrypoint.sh`）下重跑 e2e → 通过
-- `docker compose config` 校验通过
+- `node scripts/ui_reports_smoke.js`（jsdom 驱动回报面板）→ 17 项 PASS
+- gunicorn 入口（与容器相同的 `docker-entrypoint.sh`）下重跑两套 e2e → 通过
+- `docker compose config` 等价的 YAML 解析校验通过
 
-**未能实测**：交付沙箱内没有 Docker 守护进程（也没有权限创建用户命名空间），
-因此无法执行 `docker compose up --build` 本身。Dockerfile 的依赖、gunicorn
-启动命令与健康检查路径已在本机以相同命令验证；镜像构建与容器健康检查
-需要在有 Docker 的机器上再跑一次。
+**未能实测**：交付沙箱内没有 Docker 守护进程（`docker` 命令不存在，也没有权限
+创建用户命名空间），因此无法执行 `docker compose up --build` 本身，也没有跑真实
+镜像的健康检查。Dockerfile 的依赖、gunicorn 启动命令与健康检查路径已在本机以
+相同命令验证；镜像构建与容器健康检查需要在有 Docker 的机器上再跑一次。
 
 ## 未完成项 / 已知限制
 
@@ -126,6 +172,10 @@ node scripts/ui_smoke.js http://127.0.0.1:8000       # 可选，需要 npm i jsd
   永远留在队列里；没有自动超时重排。
 - **文件大小上限 1 MiB、片数上限 512**：为页面可读性做的限制；更大的文件需要调大
   `core.py` 中的常量并接受更长的片段网格。
+- **回报为手工控制流量**：回报不是自动周期发送，而是由操作者“生成 / 放行”来模拟
+  暂扣、丢失与乱序；没有真实的定时器、超时重传或丢包率模型。
+- **清空缓存后需再放行一份新回报**：发送端要等清空后的新回报才会更新“可跳过”视图；
+  若清空后一直不放行新回报，发送端会按旧纪元判为过期、退回重发（不会误跳过）。
 - **无认证、无持久化、无多用户**：仅适合本机演练，不应直接暴露到公网。
 - **UI 测试依赖 jsdom**，未放入 `requirements.txt`，属可选开发验证。
 
@@ -133,14 +183,16 @@ node scripts/ui_smoke.js http://127.0.0.1:8000       # 可选，需要 npm i jsd
 
 ```
 mptcp_drill/
-  core.py          协议模型：片段、链路、在途队列、两级确认、乱序缓存
+  core.py          协议模型：片段、链路、在途队列、两级确认、乱序缓存、缓存回报
   app.py           Flask 路由与 JSON API
   templates/index.html
   static/drill.js  页面交互与渲染
   static/style.css
-tests/            pytest：协议语义、Web API、注入安全
+tests/            pytest：协议语义、回报语义、Web API、注入安全
 scripts/
   e2e_drill.py     真实 HTTP 端到端演练（满缓存 + 断链补传）
+  e2e_reports.py   真实 HTTP 端到端演练（回报省副本 / 清空 + 回报倒序 / 停用回退）
   ui_smoke.js      可选 jsdom 页面冒烟测试
+  ui_reports_smoke.js  可选 jsdom 回报面板冒烟测试
 Dockerfile / docker-entrypoint.sh / docker-compose.yml
 ```

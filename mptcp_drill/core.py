@@ -10,6 +10,17 @@ Two acknowledgement levels are modelled:
 The receiver buffers out-of-order fragments up to a fragment-count limit.  A
 fragment that exactly fills the current gap is always accepted, even while the
 out-of-order cache is full, so the data-level ACK can advance and drain it.
+
+The receiver can also emit *cache reports*: snapshots of the fragment numbers
+it currently holds in the out-of-order cache.  Reports are explicit control
+traffic.  They are generated and held on the receiver side, then released one
+by one to the sender, so the drill can model loss/withholding and reordering of
+the report channel.  A report carries a monotonically increasing report id and
+the cache *epoch* (incremented whenever the cache is cleared).  The sender only
+skips cached fragments in a retransmission when it has actually received a
+report, and only the newest report by ``(epoch, report_id)`` is authoritative;
+late older reports are ignored.  Skipping never releases a sender copy: only
+the cumulative data-level ACK does that.
 """
 
 from __future__ import annotations
@@ -28,6 +39,7 @@ MIN_CACHE_LIMIT = 0
 MAX_CACHE_LIMIT = 256
 MAX_PIECES = 512
 MAX_EVENTS = 300
+MAX_REPORTS = 200
 LINK_IDS = ("A", "B")
 
 
@@ -61,6 +73,8 @@ class Piece:
     subflow_acks: int = 0
     ack_links: Dict[str, int] = field(default_factory=lambda: {"A": 0, "B": 0})
     last_link: Optional[str] = None
+    cache_drops: int = 0
+    cache_cleared_drop: bool = False
 
 
 @dataclass
@@ -79,6 +93,15 @@ class LinkState:
     highest_seq: Optional[int] = None
     duplicate_arrivals: int = 0
     bytes_delivered: int = 0
+
+
+@dataclass
+class CacheReport:
+    report_id: int
+    epoch: int
+    rcv_next: int
+    cache_seqs: List[int]
+    created_at: str
 
 
 class DrillSession:
@@ -142,6 +165,18 @@ class DrillSession:
         self.duplicates_ignored = 0
         self.cache_rejected = 0
         self.arrivals = 0
+        # Cache-report channel (receiver -> sender control traffic).
+        self.cache_epoch = 0
+        self.cache_cleared = 0
+        self._report_seq = 0
+        self._report_outbox: List[CacheReport] = []
+        self.reports_generated = 0
+        self.reports_released = 0
+        self.reports_received = 0
+        self.stale_reports_ignored = 0
+        self.use_cache_reports = True
+        self.latest_report: Optional[CacheReport] = None
+        self.last_retransmit: Optional[dict] = None
         self.events: Deque[dict] = deque(maxlen=MAX_EVENTS)
         self._event_seq = 0
         self._lock = threading.RLock()
@@ -241,6 +276,14 @@ class DrillSession:
         ``link`` may be ``"A"``, ``"B"`` or ``None``/``"both"``.  With both
         links online, missing fragments are spread round-robin; a fragment is
         never queued twice on the same link.
+
+        When the cache-report channel is enabled and the sender has received
+        at least one report, fragments listed in the newest *received* report
+        are skipped: the receiver already holds them, so resending them would
+        waste bandwidth.  A skip is only possible because of a report the
+        sender actually received; there is no implicit use of receiver state.
+        Skipping never releases a sender copy -- releases happen solely when
+        the cumulative data ACK covers the fragment.
         """
         with self._lock:
             if link in (None, "both"):
@@ -253,11 +296,28 @@ class DrillSession:
                     raise DrillError(f"链路 {link} 已断开，不能补送")
                 targets = [link]
 
+            skip_seqs = self._report_skip_seqs()
+            report_used = (
+                self.latest_report
+                if self.use_cache_reports
+                and self.latest_report is not None
+                and self.latest_report.epoch == self.cache_epoch
+                else None
+            )
             inflight = {lid: set(self._inflight_seqs(lid)) for lid in targets}
             count = 0
+            skipped: List[int] = []
+            sent_seqs: List[int] = []
             for piece in self.pieces:
                 if piece.end <= self.data_ack:
                     continue
+                if piece.seq in skip_seqs:
+                    # Receiver reported this fragment as already cached.  Only
+                    # skip it if it is not already on a target link; if it is
+                    # queued it is covered by the inflight check below.
+                    if not any(piece.seq in inflight[lid] for lid in targets):
+                        skipped.append(piece.seq)
+                        continue
                 if any(piece.seq in inflight[lid] for lid in targets):
                     # Already on the wire somewhere among the target links.
                     continue
@@ -268,18 +328,229 @@ class DrillSession:
                     Attempt(seq=piece.seq, link=target, number=piece.sends)
                 )
                 inflight[target].add(piece.seq)
+                sent_seqs.append(piece.seq)
                 count += 1
-            if count == 0:
+            if count == 0 and not skipped:
                 raise DrillError(
                     "没有需要补送的片段（均已在途或已被数据级确认）"
                 )
+            self.last_retransmit = {
+                "links": list(targets),
+                "sent_seqs": sent_seqs,
+                "skipped_seqs": sorted(skipped),
+                "used_report_id": report_used.report_id if report_used else None,
+                "used_report_epoch": report_used.epoch if report_used else None,
+                "report_enabled": self.use_cache_reports,
+                "report_stale": (
+                    self.use_cache_reports
+                    and self.latest_report is not None
+                    and self.latest_report.epoch != self.cache_epoch
+                ),
+            }
+            if count == 0:
+                message = (
+                    f"补送：{'/'.join(targets)} 无需重发，"
+                    f"已收到有效回报跳过缓存片段 {self._format_seqs(skipped)}"
+                )
+            else:
+                message = f"补送：{'/'.join(targets)} 排入 {count} 个未获数据级确认的片段"
+                if skipped:
+                    message += f"，凭回报跳过缓存片段 {self._format_seqs(skipped)}"
+            self._log("retransmit", message, None, level="good")
+            return self.snapshot()
+
+    # ------------------------------------------------------- cache reports
+    def _format_seqs(self, seqs: List[int], limit: int = 12) -> str:
+        if not seqs:
+            return "—"
+        shown = " ".join(f"#{s}" for s in seqs[:limit])
+        if len(seqs) > limit:
+            shown += f" …共 {len(seqs)} 片"
+        return shown
+
+    def _report_skip_seqs(self) -> set:
+        """Fragments the sender may skip: those in the newest received report.
+
+        The sender consults only the authoritative report it has actually
+        received -- the newest by ``(epoch, report_id)``.  It does not peek at
+        the receiver's live cache.  A report is only valid for skipping while
+        its epoch matches the current cache generation: once the receiver has
+        cleared its cache, a report from the earlier epoch no longer describes
+        what is held, so releasing such a report late (an out-of-order "old"
+        report) cannot block the fragments that were dropped.  The newer
+        post-clear report wins the ``(epoch, report_id)`` comparison anyway.
+        """
+        if not self.use_cache_reports or self.latest_report is None:
+            return set()
+        report = self.latest_report
+        if report.epoch != self.cache_epoch:
+            return set()
+        # Never skip anything the data ACK already covers (released) or that is
+        # not a legal fragment.  Release is still purely data-ACK driven.
+        return {
+            seq
+            for seq in report.cache_seqs
+            if 0 <= seq < self.piece_count and self.pieces[seq].end > self.data_ack
+        }
+
+    def generate_cache_report(self) -> dict:
+        """Receiver side: snapshot the out-of-order cache into the outbox.
+
+        The report is *held* on the receiver; it only reaches the sender when
+        the operator releases it with :meth:`release_cache_report`.  This models
+        a report that can be withheld or lost independently of the data path.
+        """
+        with self._lock:
+            self._report_seq += 1
+            report = CacheReport(
+                report_id=self._report_seq,
+                epoch=self.cache_epoch,
+                rcv_next=self.rcv_next,
+                cache_seqs=sorted(self.cache.keys()),
+                created_at=_utc_now(),
+            )
+            self._report_outbox.append(report)
+            if len(self._report_outbox) > MAX_REPORTS:
+                del self._report_outbox[: len(self._report_outbox) - MAX_REPORTS]
+            self.reports_generated += 1
             self._log(
-                "retransmit",
-                f"补送：{'/'.join(targets)} 排入 {count} 个未获数据级确认的片段",
-                None,
-                level="good",
+                "report",
+                f"接收端生成缓存回报 #{report.report_id}（纪元 {report.epoch}）："
+                f"缓存 {len(report.cache_seqs)} 片 {self._format_seqs(report.cache_seqs)}，"
+                f"暂扣待放行",
+                level="info",
             )
             return self.snapshot()
+
+    def release_cache_report(self, report_id: Optional[int] = None) -> dict:
+        """Deliver a held report to the sender (one report at a time).
+
+        With ``report_id`` omitted the oldest held report is released, which
+        lets the operator replay reports in order or deliberately out of order.
+        """
+        with self._lock:
+            if not self._report_outbox:
+                raise DrillError("接收端没有暂扣的缓存回报")
+            if report_id is None:
+                idx = 0
+            else:
+                try:
+                    report_id = int(report_id)
+                except (TypeError, ValueError):
+                    raise DrillError("回报编号必须是整数", 400) from None
+                idx = next(
+                    (i for i, r in enumerate(self._report_outbox)
+                     if r.report_id == report_id),
+                    None,
+                )
+                if idx is None:
+                    raise DrillError(f"回报 #{report_id} 不在接收端暂扣队列中")
+            report = self._report_outbox.pop(idx)
+            self.reports_released += 1
+            self._accept_report(report)
+            return self.snapshot()
+
+    def release_all_cache_reports(self) -> dict:
+        """Release every held report, oldest first."""
+        with self._lock:
+            if not self._report_outbox:
+                raise DrillError("接收端没有暂扣的缓存回报")
+            pending = list(self._report_outbox)
+            self._report_outbox.clear()
+            for report in pending:
+                self.reports_released += 1
+                self._accept_report(report)
+            return self.snapshot()
+
+    def _accept_report(self, report: CacheReport) -> None:
+        self.reports_received += 1
+        current = self.latest_report
+        is_newer = current is None or (report.epoch, report.report_id) > (
+            current.epoch,
+            current.report_id,
+        )
+        if is_newer:
+            self.latest_report = report
+            if report.epoch != self.cache_epoch:
+                note = (
+                    f"该回报属于清空前的旧纪元（当前 {self.cache_epoch}），"
+                    "暂不用于跳过，清空后请放行新回报"
+                )
+            else:
+                note = "补送可跳过这些片段（不释放副本）"
+            self._log(
+                "report",
+                f"发送端收到缓存回报 #{report.report_id}（纪元 {report.epoch}）："
+                f"缓存 {len(report.cache_seqs)} 片 {self._format_seqs(report.cache_seqs)}；"
+                f"{note}",
+                level="good" if report.epoch == self.cache_epoch else "warn",
+            )
+        else:
+            self.stale_reports_ignored += 1
+            self._log(
+                "report",
+                f"发送端忽略过期回报 #{report.report_id}（纪元 {report.epoch}）；"
+                f"当前有效回报 #{current.report_id}（纪元 {current.epoch}）",
+                level="warn",
+            )
+
+    def clear_cache(self) -> dict:
+        """Receiver side: drop the whole out-of-order cache and bump the epoch.
+
+        Bumping the epoch makes any previously received report stale, so the
+        fragments that were lost with the cache become eligible for resending
+        again even if an old report still listed them.
+        """
+        with self._lock:
+            dropped = sorted(self.cache.keys())
+            self.cache.clear()
+            self.cache_cleared += 1
+            self.cache_epoch += 1
+            for seq in dropped:
+                self.pieces[seq].cache_drops += 1
+                self.pieces[seq].cache_cleared_drop = True
+            # Reports already received stay as the sender's latest, but the
+            # newer epoch on the next report makes them lose the (epoch, id)
+            # comparison, so a late replay of a pre-clear report cannot make
+            # the sender skip the fragments this clear discarded.
+            self._log(
+                "cache_clear",
+                f"接收端清空乱序缓存：丢弃 {len(dropped)} 片 "
+                f"{self._format_seqs(dropped)}，缓存纪元 → {self.cache_epoch}",
+                level="warn",
+            )
+            return self.snapshot()
+
+    def set_report_mode(self, enabled: bool) -> dict:
+        """Enable/disable using cache reports for retransmission skipping.
+
+        Turning reports off is the "fall back to the original way" control: the
+        sender then resends every fragment not covered by the data ACK,
+        ignoring any reports, while data-level releases are unchanged.
+        """
+        with self._lock:
+            enabled = bool(enabled)
+            if self.use_cache_reports == enabled:
+                return self.snapshot()
+            self.use_cache_reports = enabled
+            if enabled:
+                self._log("report", "网管：恢复按缓存回报跳过已缓存片段", level="good")
+            else:
+                self._log(
+                    "report",
+                    "网管：停用缓存回报，补送改回重发全部未确认片段",
+                    level="warn",
+                )
+            return self.snapshot()
+
+    def _report_payload(self, report: CacheReport) -> dict:
+        return {
+            "report_id": report.report_id,
+            "epoch": report.epoch,
+            "rcv_next": report.rcv_next,
+            "cache_seqs": list(report.cache_seqs),
+            "created_at": report.created_at,
+        }
 
     # ----------------------------------------------------------- receiver ops
     def arrive(
@@ -438,6 +709,8 @@ class DrillSession:
             return "inflight"
         if piece.sends == 0:
             return "unsent"
+        if piece.cache_cleared_drop:
+            return "dropped"
         if piece.subflow_acks > 0:
             return "rejected"
         return "sent"
@@ -460,6 +733,7 @@ class DrillSession:
                         "subflow_acks": p.subflow_acks,
                         "ack_links": dict(p.ack_links),
                         "last_link": p.last_link,
+                        "cache_drops": p.cache_drops,
                         "state": self._piece_state(p),
                     }
                 )
@@ -501,6 +775,25 @@ class DrillSession:
                     "cache_rejected": self.cache_rejected,
                     "duplicates_ignored": self.duplicates_ignored,
                     "arrivals": self.arrivals,
+                    "cache_epoch": self.cache_epoch,
+                    "cache_cleared": self.cache_cleared,
+                },
+                "reports": {
+                    "enabled": self.use_cache_reports,
+                    "held_count": len(self._report_outbox),
+                    "held": [
+                        self._report_payload(r) for r in self._report_outbox
+                    ],
+                    "latest_received": (
+                        self._report_payload(self.latest_report)
+                        if self.latest_report is not None
+                        else None
+                    ),
+                    "generated": self.reports_generated,
+                    "released": self.reports_released,
+                    "received": self.reports_received,
+                    "stale_ignored": self.stale_reports_ignored,
+                    "last_retransmit": self.last_retransmit,
                 },
                 "sender": {
                     "retained_count": len(retained),

@@ -73,6 +73,7 @@
     if (!state || !state.session) {
       el("drill-area").hidden = true;
       el("pieces-card").hidden = true;
+      el("reports-card").hidden = true;
       el("events-card").hidden = true;
       el("session-pill").textContent = "无会话";
       el("conn-pill").textContent = "未开始";
@@ -81,6 +82,7 @@
     }
     el("drill-area").hidden = false;
     el("pieces-card").hidden = false;
+    el("reports-card").hidden = false;
     el("events-card").hidden = false;
 
     const s = state.session;
@@ -148,6 +150,7 @@
     renderPieces(state);
     renderRetained(state);
     renderCache(state);
+    renderReports(state);
     renderEvents(state);
   }
 
@@ -215,6 +218,7 @@
       inflight: "在途",
       sent: "已发送未确认",
       rejected: "被缓存上限拒绝",
+      dropped: "缓存被清空，待补送",
       unsent: "未发送",
     }[name] || name;
   }
@@ -261,6 +265,87 @@
     });
   }
 
+  function renderReports(current) {
+    const rep = current.reports || {};
+    const latest = rep.latest_received || null;
+    const last = rep.last_retransmit || null;
+
+    el("metric-report-mode").textContent = rep.enabled === false ? "停用" : "启用";
+    el("metric-report-mode-sub").textContent = rep.enabled === false
+      ? "补送重发全部未确认片段"
+      : "补送会跳过已缓存片";
+    el("metric-report-held").textContent = `${rep.held_count || 0} 份`;
+    el("metric-report-held-sub").textContent =
+      `已生成 ${rep.generated || 0} · 已放行 ${rep.released || 0}`;
+    el("metric-report-received").textContent = `${rep.received || 0} 份`;
+    el("metric-report-received-sub").textContent =
+      `过期忽略 ${rep.stale_ignored || 0}`;
+    el("metric-cache-epoch").textContent = String(current.receiver.cache_epoch || 0);
+    el("metric-cache-epoch-sub").textContent =
+      `清空 ${current.receiver.cache_cleared || 0} 次`;
+
+    const toggleBtn = document.querySelector('[data-report-action="toggle_mode"]');
+    if (toggleBtn) {
+      toggleBtn.textContent = rep.enabled === false ? "启用回报" : "停用回报";
+      toggleBtn.classList.toggle("warn-ghost", rep.enabled !== false);
+    }
+
+    el("report-notice").textContent = rep.enabled === false
+      ? "回报已停用：补送不再跳过缓存片，改回重发全部未确认片段（数据级释放不变）。"
+      : latest
+        ? `发送端当前凭回报 #${latest.report_id}（纪元 ${latest.epoch}）跳过缓存片。`
+        : "尚未有回报送达发送端，补送将重发全部未确认片段。";
+
+    const skipped = last && last.skipped_seqs ? last.skipped_seqs : [];
+    let skipLine;
+    if (!last) {
+      skipLine = "本次补送跳过片号：—";
+    } else if (last.report_stale) {
+      skipLine = "本次补送跳过片号：—（最新回报属于清空前的旧纪元，已不用于跳过；清空后的片会重新补送）";
+    } else {
+      skipLine = `本次补送跳过片号：${skipped.length ? skipped.map((n) => "#" + n).join(" ") : "—"}` +
+        `（发送 "${last.links.join("/")}"；回报 ${last.used_report_id === null ? "未用" : "#" + last.used_report_id}）`;
+    }
+    el("skip-notice").textContent = skipLine;
+
+    const heldBody = el("held-report-table").querySelector("tbody");
+    heldBody.innerHTML = "";
+    const held = rep.held || [];
+    el("held-report-tag").textContent = String(held.length);
+    if (!held.length) {
+      heldBody.innerHTML = `<tr><td colspan="4" class="empty">没有暂扣回报；点“生成回报”从接收端快照乱序缓存</td></tr>`;
+    } else {
+      held.forEach((r) => {
+        const tr = document.createElement("tr");
+        const seqs = r.cache_seqs.length
+          ? r.cache_seqs.map((n) => "#" + n).join(" ")
+          : "空";
+        tr.innerHTML = `
+          <td>#${r.report_id}</td>
+          <td>${r.epoch}</td>
+          <td class="seqs-cell"></td>
+          <td><button type="button" class="ghost tiny" data-release-id="${r.report_id}">放行</button></td>`;
+        tr.querySelector(".seqs-cell").textContent = seqs;
+        heldBody.appendChild(tr);
+      });
+    }
+
+    const latestBody = el("latest-report-table").querySelector("tbody");
+    latestBody.innerHTML = "";
+    if (!latest) {
+      el("latest-report-tag").textContent = "无";
+      latestBody.innerHTML = `<tr><td colspan="3" class="empty">发送端尚未收到任何回报</td></tr>`;
+    } else {
+      el("latest-report-tag").textContent = `#${latest.report_id}`;
+      const tr = document.createElement("tr");
+      tr.innerHTML = `<td>#${latest.report_id}</td><td>${latest.epoch}</td><td class="seqs-cell"></td>`;
+      tr.querySelector(".seqs-cell").textContent = latest.cache_seqs.length
+        ? latest.cache_seqs.map((n) => "#" + n).join(" ")
+        : "空";
+      latestBody.appendChild(tr);
+    }
+  }
+
   function renderEvents(current) {
     const list = el("event-list");
     list.innerHTML = "";
@@ -278,6 +363,15 @@
   }
 
   // --------------------------------------------------------------- actions
+  function retransmitMessage(current, prefix) {
+    const last = current && current.reports && current.reports.last_retransmit;
+    const skipped = last && last.skipped_seqs ? last.skipped_seqs : [];
+    if (skipped.length) {
+      return `${prefix}（跳过已缓存 ${skipped.map((n) => "#" + n).join(" ")}）`;
+    }
+    return prefix;
+  }
+
   async function dispatchOne(link, seq) {
     const body = { link };
     if (seq !== null && seq !== undefined && seq !== "") body.seq = Number(seq);
@@ -301,7 +395,12 @@
       return action(() => post("/api/arrive_all", { link }), "链路 " + link + " 全部到达");
     }
     if (op === "retransmit") {
-      return action(() => post("/api/retransmit", { link }), "链路 " + link + " 已补送");
+      return action(async () => {
+        const res = await post("/api/retransmit", { link });
+        render(res.state);
+        toast(retransmitMessage(res.state, `链路 ${link} 已补送`), "good");
+        return null;
+      });
     }    if (op === "release") {
       return action(
         () => post("/api/release_inflight", { link }),
@@ -329,6 +428,39 @@
     toast(`已选中片段 #${cell.dataset.seq}，可投递到任一链路`, "");
   });
 
+  el("reports-card").addEventListener("click", (event) => {
+    const releaseBtn = event.target.closest("button[data-release-id]");
+    if (releaseBtn) {
+      const id = Number(releaseBtn.dataset.releaseId);
+      return action(
+        () => post("/api/report/release", { report_id: id }),
+        `回报 #${id} 已放行给发送端`
+      );
+    }
+    const btn = event.target.closest("button[data-report-action]");
+    if (!btn) return;
+    const op = btn.dataset.reportAction;
+    if (op === "generate") {
+      return action(() => post("/api/report/generate"), "已生成一份缓存回报（暂扣）");
+    }
+    if (op === "release") {
+      return action(() => post("/api/report/release", {}), "已放行最早的一份暂扣回报");
+    }
+    if (op === "release_all") {
+      return action(() => post("/api/report/release_all"), "已放行全部暂扣回报");
+    }
+    if (op === "clear_cache") {
+      return action(() => post("/api/cache/clear"), "接收端乱序缓存已清空（纪元 +1）");
+    }
+    if (op === "toggle_mode") {
+      const enabled = !(state && state.reports && state.reports.enabled);
+      return action(
+        () => post("/api/report/mode", { enabled }),
+        enabled ? "已启用回报" : "已停用回报，补送改回全部重发"
+      );
+    }
+  });
+
   document.querySelector(".quick-buttons").addEventListener("click", async (event) => {
     const btn = event.target.closest("button[data-action]");
     if (!btn) return;
@@ -346,7 +478,7 @@
           .map((l) => `${l} ${res.state.ack.links[l].inflight_count}`)
           .join(" · ");
         render(res.state);
-        toast(`已按轮转补送未确认片段（在途 ${inflight}）`, "good");
+        toast(retransmitMessage(res.state, `已按轮转补送未确认片段（在途 ${inflight}）`), "good");
         return null;
       });
     }
